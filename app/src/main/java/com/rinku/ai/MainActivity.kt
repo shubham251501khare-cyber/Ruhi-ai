@@ -1,9 +1,16 @@
 
 package com.rinku.ai
 
+import android.Manifest
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.speech.RecognizerIntent
 import android.os.Bundle
+import android.provider.MediaStore
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
@@ -15,10 +22,28 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.*
 import androidx.compose.ui.draw.*
 import androidx.compose.ui.graphics.*
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.*
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import android.net.Uri
+import androidx.core.content.ContextCompat
+import androidx.work.Data
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkManager
+import java.util.Locale
+
+fun enqueueRinkuAction(context: Context, action: String, extra: String = "") {
+    val data = Data.Builder()
+        .putString("action", action)
+        .putString("extra", extra)
+        .build()
+    val request = OneTimeWorkRequestBuilder<RinkuWorker>()
+        .setInputData(data)
+        .build()
+    WorkManager.getInstance(context).enqueue(request)
+}
 
 private val Red = Color(0xFFFF1738)
 private val Dark = Color(0xFF08080D)
@@ -27,8 +52,67 @@ private val White = Color.White
 private val Grey = Color(0xFFAAA5B0)
 
 class MainActivity : ComponentActivity() {
+    private var onSpeechResult: ((String?) -> Unit)? = null
+    private var onPermissionDenied: (() -> Unit)? = null
+
+    private val notificationPermission =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+
+    private val microphonePermission =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (granted) startSpeechRecognition()
+            else onPermissionDenied?.invoke()
+        }
+
+    private val speechRecognition =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            val text = result.data
+                ?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+                ?.firstOrNull()
+            onSpeechResult?.invoke(text)
+        }
+
+    fun requestSpeechRecognition(
+        onResult: (String?) -> Unit,
+        onDenied: () -> Unit
+    ) {
+        onSpeechResult = onResult
+        onPermissionDenied = onDenied
+
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+            == PackageManager.PERMISSION_GRANTED
+        ) {
+            startSpeechRecognition()
+        } else {
+            microphonePermission.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    private fun startSpeechRecognition() {
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(
+                RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
+            )
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault())
+            putExtra(RecognizerIntent.EXTRA_PROMPT, "Rinku ko bolo")
+        }
+
+        if (intent.resolveActivity(packageManager) == null) {
+            onSpeechResult?.invoke(null)
+        } else {
+            speechRecognition.launch(intent)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
         window.statusBarColor = android.graphics.Color.rgb(12, 8, 14)
         window.navigationBarColor = android.graphics.Color.rgb(12, 8, 14)
         setContent {
@@ -41,6 +125,8 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 fun RinkuApp() {
+    val context = LocalContext.current
+    val activity = context as? MainActivity
     var tab by remember { mutableStateOf("Home") }
     var settings by remember { mutableStateOf(false) }
     var listening by remember { mutableStateOf(false) }
@@ -88,19 +174,35 @@ fun RinkuApp() {
                         listening = listening,
                         status = status,
                         onMic = {
-                            listening = !listening
-                            status = if (listening)
-                                "Voice mode started"
-                            else
-                                "Voice mode stopped"
+                            listening = true
+                            status = "Sun raha hoon..."
+                            activity?.requestSpeechRecognition(
+                                onResult = { spoken ->
+                                    listening = false
+                                    if (spoken.isNullOrBlank()) {
+                                        status = "Voice command nahi mili"
+                                    } else {
+                                        status = handleVoiceCommand(context, spoken)
+                                    }
+                                },
+                                onDenied = {
+                                    listening = false
+                                    status = "Microphone permission zaroori hai"
+                                }
+                            )
                         }
                     )
 
-                    "Apps" -> AppsScreen {
-                        status = "$it selected"
+                    "Apps" -> AppsScreen { app ->
+                        status = launchApp(context, app)
                     }
 
-                    "Chat" -> ChatScreen()
+                    "Chat" -> ChatScreen(
+                        onMessage = { message ->
+                            val reply = handleVoiceCommand(context, message)
+                            "Rinku: $reply"
+                        }
+                    )
 
                     "Tools" -> ToolsScreen {
                         status = "$it selected"
@@ -324,6 +426,78 @@ fun HomeScreen(
     }
 }
 
+fun launchApp(context: Context, appName: String): String {
+    val (packageName, intent) = when (appName) {
+        "YouTube" -> "com.google.android.youtube" to
+            Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com"))
+        "Google" -> "com.google.android.googlequicksearchbox" to
+            Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com"))
+        "WhatsApp" -> "com.whatsapp" to
+            Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        "Camera" -> null to Intent(MediaStore.ACTION_IMAGE_CAPTURE)
+        "Phone" -> null to Intent(Intent.ACTION_DIAL)
+        "Messages" -> "com.google.android.apps.messaging" to
+            Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        "Browser" -> null to Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com"))
+        else -> null to Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+    }
+
+    if (packageName != null) {
+        intent.setPackage(packageName)
+    }
+    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+
+    return try {
+        context.startActivity(intent)
+        "$appName opened"
+    } catch (_: Exception) {
+        val launcher = context.packageManager.getLaunchIntentForPackage(packageName.orEmpty())
+        if (launcher != null) {
+            launcher.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(launcher)
+            "$appName opened"
+        } else {
+            "$appName app installed nahi mila"
+        }
+    }
+}
+
+fun handleVoiceCommand(context: Context, spoken: String): String {
+    val command = spoken.lowercase(Locale.getDefault())
+
+    if (command.contains("whatsapp")) {
+        val message = when {
+            command.contains("hello") -> "Hello"
+            command.contains("good morning") -> "Good morning"
+            command.contains("good night") -> "Good night"
+            else -> spoken.trim()
+        }
+        enqueueRinkuAction(context, "open_whatsapp", message)
+        return "Background WhatsApp action queued"
+    }
+
+    val appName = when {
+        command.contains("youtube") -> "YouTube"
+        command.contains("google") -> "Google"
+        command.contains("camera") -> "Camera"
+        command.contains("phone") || command.contains("dial") -> "Phone"
+        command.contains("message") || command.contains("sms") -> "Messages"
+        command.contains("browser") || command.contains("open internet") -> "Browser"
+        else -> null
+    }
+
+    if (appName != null) {
+        enqueueRinkuAction(context, "open_app", appName)
+        return "Background action queued: $appName"
+    }
+
+    if (command.contains("hello") || command.contains("namaste")) {
+        return "Namaste! Main Rinku hoon. Aap kya karwana chahte hain?"
+    }
+
+    return "Samajh gaya: \"$spoken\""
+}
+
 @Composable
 fun FeatureCard(icon: String, title: String, subtitle: String) {
     Row(
@@ -359,6 +533,7 @@ fun AppsScreen(onSelect: (String) -> Unit) {
         val apps = listOf(
             "▶" to "YouTube",
             "G" to "Google",
+            "W" to "WhatsApp",
             "📷" to "Camera",
             "☎" to "Phone",
             "✉" to "Messages",
@@ -392,7 +567,7 @@ fun AppsScreen(onSelect: (String) -> Unit) {
 }
 
 @Composable
-fun ChatScreen() {
+fun ChatScreen(onMessage: (String) -> String) {
     var input by remember { mutableStateOf("") }
     var messages by remember {
         mutableStateOf(listOf("Rinku: Hello! Main Rinku AI hoon."))
@@ -431,7 +606,9 @@ fun ChatScreen() {
             Button(
                 onClick = {
                     if (input.isNotBlank()) {
-                        messages = messages + "You: $input"
+                        val sent = input
+                        val response = onMessage(sent)
+                        messages = messages + "You: $sent" + response
                         input = ""
                     }
                 },
