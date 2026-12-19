@@ -1,9 +1,18 @@
 
 package com.rinku.ai
 
+import android.Manifest
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Bundle
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import androidx.core.content.ContextCompat
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
@@ -19,6 +28,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.*
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.Locale
 
 private val Red = Color(0xFFFF1738)
 private val Dark = Color(0xFF08080D)
@@ -26,26 +42,216 @@ private val Panel = Color(0xFF17131C)
 private val White = Color.White
 private val Grey = Color(0xFFAAA5B0)
 
+object GeminiClient {
+    suspend fun ask(apiKey: String, prompt: String): String =
+        withContext(Dispatchers.IO) {
+            var connection: HttpURLConnection? = null
+            try {
+                val url = URL(
+                    "https://generativelanguage.googleapis.com/v1beta/" +
+                        "models/gemini-2.5-flash:generateContent"
+                )
+                connection = url.openConnection() as HttpURLConnection
+                connection.requestMethod = "POST"
+                connection.setRequestProperty("Content-Type", "application/json")
+                connection.setRequestProperty("x-goog-api-key", apiKey.trim())
+                connection.connectTimeout = 20_000
+                connection.readTimeout = 30_000
+                connection.doOutput = true
+
+                val body = JSONObject()
+                    .put(
+                        "contents",
+                        org.json.JSONArray().put(
+                            JSONObject().put(
+                                "parts",
+                                org.json.JSONArray().put(
+                                    JSONObject().put("text", prompt)
+                                )
+                            )
+                        )
+                    )
+
+                connection.outputStream.use { it.write(body.toString().toByteArray()) }
+
+                val code = connection.responseCode
+                val stream = if (code in 200..299) {
+                    connection.inputStream
+                } else {
+                    connection.errorStream
+                }
+                val response = stream?.bufferedReader()?.use { it.readText() } ?: ""
+
+                if (code !in 200..299) {
+                    val error = try {
+                        JSONObject(response).optJSONObject("error")?.optString("message")
+                    } catch (_: Exception) {
+                        null
+                    }
+                    "Gemini error ($code): ${error ?: "Request failed"}"
+                } else {
+                    val candidates = JSONObject(response).optJSONArray("candidates")
+                    val text = candidates
+                        ?.optJSONObject(0)
+                        ?.optJSONObject("content")
+                        ?.optJSONArray("parts")
+                        ?.optJSONObject(0)
+                        ?.optString("text")
+                        ?.trim()
+
+                    if (!text.isNullOrBlank()) text else "Gemini returned an empty reply"
+                }
+            } catch (error: Exception) {
+                "Connection error: ${error.message ?: "Could not reach Gemini"}"
+            } finally {
+                connection?.disconnect()
+            }
+        }
+}
+
 class MainActivity : ComponentActivity() {
+    private var speechRecognizer: SpeechRecognizer? = null
+    private var micPermissionAction: (() -> Unit)? = null
+    private var onSpeechStatus: ((String) -> Unit)? = null
+
+    private val microphonePermission =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (granted) {
+                micPermissionAction?.invoke()
+            } else {
+                onSpeechStatus?.invoke("Microphone permission denied")
+            }
+            micPermissionAction = null
+        }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.statusBarColor = android.graphics.Color.rgb(12, 8, 14)
         window.navigationBarColor = android.graphics.Color.rgb(12, 8, 14)
         setContent {
             MaterialTheme {
-                RinkuApp()
+                RinkuApp(activity = this)
             }
         }
+    }
+
+    fun startListening(onResult: (String) -> Unit, onStatus: (String) -> Unit) {
+        onSpeechStatus = onStatus
+
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            micPermissionAction = { startListening(onResult, onStatus) }
+            microphonePermission.launch(Manifest.permission.RECORD_AUDIO)
+            return
+        }
+
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            onStatus("Speech recognition is not available on this device")
+            return
+        }
+
+        speechRecognizer?.destroy()
+        speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
+            setRecognitionListener(object : RecognitionListener {
+                override fun onReadyForSpeech(params: Bundle?) {
+                    onStatus("Listening...")
+                }
+
+                override fun onBeginningOfSpeech() {}
+                override fun onRmsChanged(rmsdB: Float) {}
+                override fun onBufferReceived(buffer: ByteArray?) {}
+                override fun onEndOfSpeech() {}
+                override fun onEvent(eventType: Int, params: Bundle?) {}
+
+                override fun onError(error: Int) {
+                    val message = when (error) {
+                        SpeechRecognizer.ERROR_AUDIO -> "Audio recording error"
+                        SpeechRecognizer.ERROR_CLIENT -> "Microphone client error"
+                        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
+                            "Microphone permission is required"
+                        SpeechRecognizer.ERROR_NETWORK ->
+                            "Network unavailable for voice recognition"
+                        SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
+                            "Voice recognition timed out"
+                        SpeechRecognizer.ERROR_NO_MATCH -> "I could not understand that"
+                        SpeechRecognizer.ERROR_RECOGNIZER_BUSY ->
+                            "Voice recognizer is busy"
+                        SpeechRecognizer.ERROR_SERVER -> "Voice recognition server error"
+                        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "No speech detected"
+                        else -> "Voice recognition failed"
+                    }
+                    onStatus(message)
+                }
+
+                override fun onResults(results: Bundle) {
+                    val text = results
+                        .getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        ?.firstOrNull()
+                    if (!text.isNullOrBlank()) {
+                        onResult(text)
+                    } else {
+                        onStatus("I could not understand that")
+                    }
+                }
+
+                override fun onPartialResults(partialResults: Bundle) {}
+            })
+
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(
+                    RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                    RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
+                )
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault())
+                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
+                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+            }
+            startListening(intent)
+        }
+    }
+
+    fun stopListening() {
+        speechRecognizer?.stopListening()
+        speechRecognizer?.destroy()
+        speechRecognizer = null
+    }
+
+    override fun onDestroy() {
+        stopListening()
+        super.onDestroy()
     }
 }
 
 @Composable
-fun RinkuApp() {
+fun RinkuApp(activity: MainActivity) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val preferences =
+        remember { context.getSharedPreferences("rinku_ai", Context.MODE_PRIVATE) }
     var tab by remember { mutableStateOf("Home") }
     var settings by remember { mutableStateOf(false) }
     var listening by remember { mutableStateOf(false) }
-    var apiKey by remember { mutableStateOf("") }
+    var apiKey by remember {
+        mutableStateOf(preferences.getString("gemini_api_key", "") ?: "")
+    }
     var status by remember { mutableStateOf("Hello! Main Rinku hoon ❤️") }
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+
+    fun askGemini(prompt: String) {
+        if (apiKey.isBlank()) {
+            status = "Settings mein Gemini API key add karein"
+            settings = true
+            listening = false
+            return
+        }
+
+        status = "Rinku soch rahi hai..."
+        listening = false
+        scope.launch {
+            val reply = GeminiClient.ask(apiKey, prompt)
+            status = reply
+        }
+    }
 
     Box(
         Modifier
@@ -88,11 +294,27 @@ fun RinkuApp() {
                         listening = listening,
                         status = status,
                         onMic = {
-                            listening = !listening
-                            status = if (listening)
-                                "Voice mode started"
-                            else
-                                "Voice mode stopped"
+                            if (listening) {
+                                activity.stopListening()
+                                listening = false
+                                status = "Voice mode stopped"
+                            } else {
+                                listening = true
+                                activity.startListening(
+                                    onResult = { text ->
+                                        status = "You: $text"
+                                        askGemini(text)
+                                    },
+                                    onStatus = { message ->
+                                        status = message
+                                        if (message != "Listening..." &&
+                                            message != "Rinku soch rahi hai..."
+                                        ) {
+                                            listening = false
+                                        }
+                                    }
+                                )
+                            }
                         }
                     )
 
@@ -100,7 +322,12 @@ fun RinkuApp() {
                         status = "$it selected"
                     }
 
-                    "Chat" -> ChatScreen()
+                    "Chat" -> ChatScreen(
+                        apiKey = apiKey,
+                        onMissingKey = {
+                            settings = true
+                        }
+                    )
 
                     "Tools" -> ToolsScreen {
                         status = "$it selected"
@@ -169,6 +396,7 @@ fun RinkuApp() {
                     OutlinedTextField(
                         value = apiKey,
                         onValueChange = { apiKey = it },
+                        visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
                         placeholder = {
                             Text("Enter your API key")
                         },
@@ -185,7 +413,17 @@ fun RinkuApp() {
 
                     Spacer(Modifier.height(18.dp))
                     Button(
-                        onClick = { settings = false },
+                        onClick = {
+                            preferences.edit()
+                                .putString("gemini_api_key", apiKey.trim())
+                                .apply()
+                            status = if (apiKey.trim().isBlank()) {
+                                "Gemini API key required"
+                            } else {
+                                "Gemini API key saved"
+                            }
+                            settings = false
+                        },
                         colors = ButtonDefaults.buttonColors(
                             containerColor = Red
                         ),
@@ -392,11 +630,12 @@ fun AppsScreen(onSelect: (String) -> Unit) {
 }
 
 @Composable
-fun ChatScreen() {
+fun ChatScreen(apiKey: String, onMissingKey: () -> Unit) {
     var input by remember { mutableStateOf("") }
     var messages by remember {
         mutableStateOf(listOf("Rinku: Hello! Main Rinku AI hoon."))
     }
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
 
     Column(Modifier.fillMaxSize().padding(16.dp)) {
         Text("Rinku Chat", color = White, fontSize = 25.sp,
@@ -431,8 +670,20 @@ fun ChatScreen() {
             Button(
                 onClick = {
                     if (input.isNotBlank()) {
-                        messages = messages + "You: $input"
+                        val prompt = input.trim()
+                        messages = messages + "You: $prompt"
                         input = ""
+                        if (apiKey.isBlank()) {
+                            messages = messages + "Rinku: Settings mein Gemini API key add karein."
+                            onMissingKey()
+                        } else {
+                            messages = messages + "Rinku: Thinking..."
+                            scope.launch {
+                                val reply = GeminiClient.ask(apiKey, prompt)
+                                messages = messages.dropLast(1) +
+                                    "Rinku: $reply"
+                            }
+                        }
                     }
                 },
                 colors = ButtonDefaults.buttonColors(
