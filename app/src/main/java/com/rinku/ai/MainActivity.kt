@@ -9,6 +9,8 @@ import android.os.Bundle
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import androidx.core.content.ContextCompat
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -29,6 +31,7 @@ import androidx.compose.ui.unit.*
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -113,6 +116,11 @@ class MainActivity : ComponentActivity() {
     private var speechRecognizer: SpeechRecognizer? = null
     private var micPermissionAction: (() -> Unit)? = null
     private var onSpeechStatus: ((String) -> Unit)? = null
+    private var textToSpeech: TextToSpeech? = null
+    private var textToSpeechInitialized = false
+    private var textToSpeechReady = false
+    private var pendingSpeech: Pair<String, () -> Unit>? = null
+    private val speechCallbacks = mutableMapOf<String, () -> Unit>()
 
     private val microphonePermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -128,6 +136,29 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         window.statusBarColor = android.graphics.Color.rgb(12, 8, 14)
         window.navigationBarColor = android.graphics.Color.rgb(12, 8, 14)
+        textToSpeech = TextToSpeech(this) { result ->
+            textToSpeechInitialized = true
+            if (result == TextToSpeech.SUCCESS) {
+                textToSpeechReady = true
+                val hindi = Locale("hi", "IN")
+                val hindiResult = textToSpeech?.setLanguage(hindi)
+                if (hindiResult == TextToSpeech.LANG_MISSING_DATA ||
+                    hindiResult == TextToSpeech.LANG_NOT_SUPPORTED) {
+                    textToSpeech?.setLanguage(Locale.getDefault())
+                }
+                textToSpeech?.setSpeechRate(0.95f)
+                pendingSpeech?.let { (text, onDone) ->
+                    pendingSpeech = null
+                    speakReady(text, onDone)
+                }
+            } else {
+                runOnUiThread {
+                    onSpeechStatus?.invoke("Text-to-speech is not available on this device")
+                    pendingSpeech?.second?.invoke()
+                    pendingSpeech = null
+                }
+            }
+        }
         setContent {
             MaterialTheme {
                 RinkuApp(activity = this)
@@ -211,14 +242,66 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    fun speak(text: String, onDone: () -> Unit) {
+        if (textToSpeechReady) {
+            speakReady(text, onDone)
+        } else if (textToSpeechInitialized) {
+            onSpeechStatus?.invoke("Text-to-speech is not available on this device")
+            onDone()
+        } else {
+            pendingSpeech = text to onDone
+        }
+    }
+
+    private fun speakReady(text: String, onDone: () -> Unit) {
+        val utteranceId = System.currentTimeMillis().toString()
+        speechCallbacks[utteranceId] = onDone
+        textToSpeech?.setOnUtteranceProgressListener(
+            object : UtteranceProgressListener() {
+                override fun onStart(id: String?) {}
+
+                override fun onDone(id: String?) {
+                    finishSpeaking(id)
+                }
+
+                @Deprecated("Deprecated in Java")
+                override fun onError(id: String?) {
+                    finishSpeaking(id)
+                }
+            }
+        )
+        val result = textToSpeech?.speak(
+            text,
+            TextToSpeech.QUEUE_FLUSH,
+            null,
+            utteranceId
+        )
+        if (result == TextToSpeech.ERROR) {
+            finishSpeaking(utteranceId)
+            onSpeechStatus?.invoke("Could not play the spoken reply")
+        }
+    }
+
+    private fun finishSpeaking(utteranceId: String?) {
+        if (utteranceId == null) return
+        runOnUiThread {
+            speechCallbacks.remove(utteranceId)?.invoke()
+        }
+    }
+
     fun stopListening() {
-        speechRecognizer?.stopListening()
+        onSpeechStatus = null
+        speechRecognizer?.cancel()
         speechRecognizer?.destroy()
         speechRecognizer = null
+        textToSpeech?.stop()
+        speechCallbacks.clear()
+        pendingSpeech = null
     }
 
     override fun onDestroy() {
         stopListening()
+        textToSpeech?.shutdown()
         super.onDestroy()
     }
 }
@@ -237,20 +320,49 @@ fun RinkuApp(activity: MainActivity) {
     var status by remember { mutableStateOf("Hello! Main Rinku hoon ❤️") }
     val scope = androidx.compose.runtime.rememberCoroutineScope()
 
-    fun askGemini(prompt: String) {
+    lateinit var beginListening: () -> Unit
+
+    fun askGemini(prompt: String, speakReply: Boolean = false) {
         if (apiKey.isBlank()) {
             status = "Settings mein Gemini API key add karein"
             settings = true
+            activity.stopListening()
             listening = false
             return
         }
 
         status = "Rinku soch rahi hai..."
-        listening = false
         scope.launch {
             val reply = GeminiClient.ask(apiKey, prompt)
             status = reply
+            if (speakReply && listening) {
+                activity.speak(reply) {
+                    if (listening) beginListening()
+                }
+            }
         }
+    }
+
+    beginListening = {
+        activity.startListening(
+            onResult = { text ->
+                status = "You: $text"
+                askGemini(text, speakReply = true)
+            },
+            onStatus = { message ->
+                status = message
+                if (message == "No speech detected" ||
+                    message == "I could not understand that"
+                ) {
+                    scope.launch {
+                        delay(500)
+                        if (listening) beginListening()
+                    }
+                } else if (message != "Listening...") {
+                    listening = false
+                }
+            }
+        )
     }
 
     Box(
@@ -300,20 +412,7 @@ fun RinkuApp(activity: MainActivity) {
                                 status = "Voice mode stopped"
                             } else {
                                 listening = true
-                                activity.startListening(
-                                    onResult = { text ->
-                                        status = "You: $text"
-                                        askGemini(text)
-                                    },
-                                    onStatus = { message ->
-                                        status = message
-                                        if (message != "Listening..." &&
-                                            message != "Rinku soch rahi hai..."
-                                        ) {
-                                            listening = false
-                                        }
-                                    }
-                                )
+                                beginListening()
                             }
                         }
                     )
@@ -547,7 +646,7 @@ fun HomeScreen(
 
         Spacer(Modifier.height(10.dp))
         Text(
-            if (listening) "TAP TO STOP" else "TAP TO SPEAK",
+            if (listening) "VOICE MODE ON • TAP TO STOP" else "TAP TO SPEAK",
             color = Grey, fontSize = 11.sp
         )
 
