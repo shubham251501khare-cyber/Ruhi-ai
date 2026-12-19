@@ -2,10 +2,17 @@
 package com.rinku.ai
 
 import android.Manifest
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.hardware.camera2.CameraAccessException
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
+import android.media.AudioManager
+import android.net.Uri
 import android.os.Bundle
+import android.provider.Settings
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -116,6 +123,8 @@ class MainActivity : ComponentActivity() {
     private var speechRecognizer: SpeechRecognizer? = null
     private var micPermissionAction: (() -> Unit)? = null
     private var onSpeechStatus: ((String) -> Unit)? = null
+    private var pendingTorchAction: (() -> Unit)? = null
+    private var pendingTorchResult: ((String, Boolean) -> Unit)? = null
     private var textToSpeech: TextToSpeech? = null
     private var textToSpeechInitialized = false
     private var textToSpeechReady = false
@@ -130,6 +139,19 @@ class MainActivity : ComponentActivity() {
                 onSpeechStatus?.invoke("Microphone permission denied")
             }
             micPermissionAction = null
+        }
+
+    private val cameraPermission =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            val action = pendingTorchAction
+            val callback = pendingTorchResult
+            pendingTorchAction = null
+            pendingTorchResult = null
+            if (granted) {
+                action?.invoke()
+            } else {
+                callback?.invoke("Camera permission is needed for flashlight control", true)
+            }
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -253,6 +275,189 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    fun executeVoiceCommand(
+        command: String,
+        onResult: (String, Boolean) -> Unit
+    ): Boolean {
+        val original = command.trim()
+        val normalized = original.lowercase(Locale.ROOT)
+        val torchOn = normalized.containsAny(
+            "flashlight on", "torch on", "turn on flashlight", "turn on torch",
+            "light on", "flashlight chalu", "torch chalu", "torch jalao", "torch चालू",
+            "टॉर्च चालू", "फ्लैशलाइट चालू", "टॉर्च जलाओ"
+        )
+        val torchOff = normalized.containsAny(
+            "flashlight off", "torch off", "turn off flashlight", "turn off torch",
+            "light off", "flashlight band", "torch band", "torch bujhao", "torch बंद",
+            "टॉर्च बंद", "फ्लैशलाइट बंद"
+        )
+        if (torchOn || torchOff) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
+                == PackageManager.PERMISSION_GRANTED
+            ) {
+                setFlashlight(torchOn, onResult)
+            } else {
+                pendingTorchAction = { setFlashlight(torchOn, onResult) }
+                pendingTorchResult = onResult
+                cameraPermission.launch(Manifest.permission.CAMERA)
+            }
+            return true
+        }
+
+        val volumeDirection = when {
+            normalized.containsAny(
+                "volume up", "increase volume", "turn up volume", "awaz badhao",
+                "volume badhao", "आवाज़ बढ़ाओ", "वॉल्यूम बढ़ाओ"
+            ) -> AudioManager.ADJUST_RAISE
+            normalized.containsAny(
+                "volume down", "decrease volume", "turn down volume", "awaz kam",
+                "volume kam", "आवाज़ कम", "वॉल्यूम कम"
+            ) -> AudioManager.ADJUST_LOWER
+            else -> null
+        }
+        if (volumeDirection != null) {
+            val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            audioManager.adjustStreamVolume(
+                AudioManager.STREAM_MUSIC,
+                volumeDirection,
+                AudioManager.FLAG_SHOW_UI
+            )
+            onResult(
+                if (volumeDirection == AudioManager.ADJUST_RAISE) {
+                    "Media volume increased"
+                } else {
+                    "Media volume decreased"
+                },
+                true
+            )
+            return true
+        }
+
+        val systemSettingsIntent = when {
+            normalized.containsAny("wifi settings", "wifi kholo", "वाई फाई खोलो", "वाई-फाई खोलो") ->
+                Intent(Settings.ACTION_WIFI_SETTINGS)
+            normalized.containsAny("bluetooth settings", "bluetooth kholo", "ब्लूटूथ खोलो") ->
+                Intent(Settings.ACTION_BLUETOOTH_SETTINGS)
+            normalized.containsAny("open settings", "settings kholo", "सेटिंग्स खोलो") ->
+                Intent(Settings.ACTION_SETTINGS)
+            else -> null
+        }
+        if (systemSettingsIntent != null) {
+            openExternalScreen(systemSettingsIntent, "Opening Settings", onResult)
+            return true
+        }
+
+        val callNumber = Regex(
+            "^(?:call|dial)\\s+([+\\d][\\d\\s().-]*)$|^([+\\d][\\d\\s().-]*)\\s+ko call karo$"
+        ).find(normalized)
+        if (callNumber != null) {
+            val number = (callNumber.groups[1]?.value ?: callNumber.groups[2]?.value)
+                ?.toPhoneNumber()
+            if (number.isNullOrBlank()) {
+                onResult("Say call followed by the phone number", true)
+            } else {
+                val intent = Intent(Intent.ACTION_DIAL, Uri.fromParts("tel", number, null))
+                openExternalScreen(intent, "Opening the dialer for $number", onResult)
+            }
+            return true
+        }
+
+        val sms = Regex(
+            "^(?:text|sms|message)(?:\\s+to)?\\s+([+\\d][\\d\\s().-]*?)\\s+(?:saying|message)\\s+(.+)$|" +
+                "^sms\\s+([+\\d][\\d\\s().-]*?)\\s+(.+)$",
+            RegexOption.IGNORE_CASE
+        ).find(original)
+        if (sms != null) {
+            val number = (sms.groups[1]?.value ?: sms.groups[3]?.value)?.toPhoneNumber()
+            val message = sms.groups[2]?.value ?: sms.groups[4]?.value
+            if (number.isNullOrBlank() || message.isNullOrBlank()) {
+                onResult("Say SMS, the phone number, then the message", true)
+            } else {
+                val intent = Intent(Intent.ACTION_SENDTO, Uri.fromParts("smsto", number, null))
+                    .putExtra("sms_body", message)
+                openExternalScreen(intent, "Opening a text to $number for you to review", onResult)
+            }
+            return true
+        }
+
+        val appName = Regex("^(?:open|launch|start)\\s+(.+)$")
+            .find(normalized)?.groupValues?.get(1)
+            ?: Regex("^(.+?)\\s+(?:khol[o]?|kholo|khol do|खोलो|खोलें)$")
+                .find(normalized)?.groupValues?.get(1)
+        if (appName != null) {
+            val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+            val apps = packageManager.queryIntentActivities(launcherIntent, 0)
+            val exactMatch = apps.firstOrNull {
+                it.loadLabel(packageManager).toString().equals(appName, ignoreCase = true)
+            }
+            val partialMatches = apps.filter {
+                val label = it.loadLabel(packageManager).toString().lowercase(Locale.ROOT)
+                label.contains(appName) || appName.contains(label)
+            }
+            val match = exactMatch ?: partialMatches.singleOrNull()
+
+            if (match == null) {
+                onResult("I could not find the app $appName", true)
+            } else {
+                val intent = packageManager.getLaunchIntentForPackage(match.activityInfo.packageName)
+                if (intent == null) {
+                    onResult("Could not open ${match.loadLabel(packageManager)}", true)
+                } else {
+                    openExternalScreen(
+                        intent,
+                        "Opening ${match.loadLabel(packageManager)}",
+                        onResult
+                    )
+                }
+            }
+            return true
+        }
+
+        return false
+    }
+
+    private fun setFlashlight(enabled: Boolean, onResult: (String, Boolean) -> Unit) {
+        val cameraManager = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+        val cameraId = try {
+            cameraManager.cameraIdList.firstOrNull { id ->
+                cameraManager.getCameraCharacteristics(id)
+                    .get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+            }
+        } catch (_: CameraAccessException) {
+            onResult("Could not access the flashlight on this device", true)
+            return
+        }
+        if (cameraId == null) {
+            onResult("This device does not have a flashlight", true)
+            return
+        }
+
+        try {
+            cameraManager.setTorchMode(cameraId, enabled)
+            onResult(if (enabled) "Flashlight turned on" else "Flashlight turned off", true)
+        } catch (_: CameraAccessException) {
+            onResult("Could not change flashlight state", true)
+        } catch (_: IllegalArgumentException) {
+            onResult("Could not change flashlight state", true)
+        } catch (_: SecurityException) {
+            onResult("Could not change flashlight state", true)
+        }
+    }
+
+    private fun openExternalScreen(
+        intent: Intent,
+        message: String,
+        onResult: (String, Boolean) -> Unit
+    ) {
+        try {
+            stopListening()
+            startActivity(intent)
+            onResult(message, false)
+        } catch (_: ActivityNotFoundException) {
+            onResult("No app is available to handle that command", true)
+        }
+    }
+
     private fun speakReady(text: String, onDone: () -> Unit) {
         val utteranceId = System.currentTimeMillis().toString()
         speechCallbacks[utteranceId] = onDone
@@ -306,6 +511,21 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+private fun String.containsAny(vararg phrases: String): Boolean =
+    phrases.any { contains(it) }
+
+private fun String.toPhoneNumber(): String =
+    filter { it.isDigit() || it == '+' }
+        .mapNotNull { char ->
+            val digit = Character.digit(char, 10)
+            when {
+                digit >= 0 -> ('0'.code + digit).toChar()
+                char == '+' -> char
+                else -> null
+            }
+        }
+        .joinToString("")
+
 @Composable
 fun RinkuApp(activity: MainActivity) {
     val context = androidx.compose.ui.platform.LocalContext.current
@@ -346,8 +566,20 @@ fun RinkuApp(activity: MainActivity) {
     beginListening = {
         activity.startListening(
             onResult = { text ->
-                status = "You: $text"
-                askGemini(text, speakReply = true)
+                val handled = activity.executeVoiceCommand(text) { message, resumeListening ->
+                    status = message
+                    if (resumeListening) {
+                        activity.speak(message) {
+                            if (listening) beginListening()
+                        }
+                    } else {
+                        listening = false
+                    }
+                }
+                if (!handled) {
+                    status = "You: $text"
+                    askGemini(text, speakReply = true)
+                }
             },
             onStatus = { message ->
                 status = message
@@ -590,6 +822,10 @@ fun HomeScreen(
 
         Text("Your smart personal assistant",
             color = Grey, fontSize = 13.sp)
+        Text(
+            "Try: “YouTube kholo”, “torch on”, “volume badhao”",
+            color = Grey, fontSize = 11.sp
+        )
 
         Spacer(Modifier.height(30.dp))
 
