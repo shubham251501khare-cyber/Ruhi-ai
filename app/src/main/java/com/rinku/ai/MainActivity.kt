@@ -49,7 +49,7 @@ object GeminiClient {
             try {
                 val url = URL(
                     "https://generativelanguage.googleapis.com/v1beta/" +
-                        "models/gemini-2.5-flash:generateContent"
+                        "models/gemini-3.5-flash-lite:generateContent"
                 )
                 connection = url.openConnection() as HttpURLConnection
                 connection.requestMethod = "POST"
